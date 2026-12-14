@@ -88,12 +88,33 @@ async function navigateToNote(payload: {
   }
 }
 
+/**
+ * Tabs allowed to load one PDF without being pulled into Jot's viewer, so the
+ * "Chrome viewer" button can hand a file back to the built-in reader. Without
+ * this, navigating to the PDF would just be intercepted again — a loop.
+ */
+const nativeBypass = new Map<number, { url: string; until: number }>();
+
+function allowNativePdfOnce(tabId: number, url: string): void {
+  nativeBypass.set(tabId, { url, until: Date.now() + 15_000 });
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => nativeBypass.delete(tabId));
+
 chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
   if (details.frameId !== 0) return; // top-level navigations only
   const url = details.url;
   // Never intercept our own pages (avoids a redirect loop).
   if (url.startsWith(chrome.runtime.getURL(''))) return;
   if (!PDF_URL_RE.test(url)) return;
+
+  // Honour a one-shot "open in Chrome's viewer" request for this tab.
+  const bypass = nativeBypass.get(details.tabId);
+  if (bypass) {
+    nativeBypass.delete(details.tabId);
+    if (bypass.until > Date.now() && stripHash(bypass.url) === stripHash(url)) return;
+  }
+
   if (!(await isPdfViewerEnabled())) return;
   try {
     await chrome.tabs.update(details.tabId, { url: viewerUrlFor(url) });
@@ -163,6 +184,23 @@ chrome.runtime.onMessage.addListener(
       opening
         .then(() => sendResponse({ ok: true }))
         .catch((err) => sendResponse({ ok: false, error: err?.message ?? String(err) }));
+      return true;
+    }
+
+    if (message.type === 'OPEN_NATIVE_PDF') {
+      const tabId = sender.tab?.id;
+      if (tabId == null) {
+        sendResponse({ ok: false, error: 'No tab to navigate' });
+        return false;
+      }
+      allowNativePdfOnce(tabId, message.payload.url);
+      chrome.tabs
+        .update(tabId, { url: message.payload.url })
+        .then(() => sendResponse({ ok: true }))
+        .catch((err) => {
+          nativeBypass.delete(tabId); // navigation failed; don't leave it armed
+          sendResponse({ ok: false, error: err?.message ?? String(err) });
+        });
       return true;
     }
 

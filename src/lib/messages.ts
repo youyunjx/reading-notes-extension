@@ -11,7 +11,9 @@ export type RuntimeMessage =
       payload: { noteId: string; url: string; quote: string; pdfPage?: number };
     }
   /** Background → content script: scroll to a quote on the current page. */
-  | { type: 'SCROLL_TO_QUOTE'; payload: { noteId: string; quote: string } };
+  | { type: 'SCROLL_TO_QUOTE'; payload: { noteId: string; quote: string } }
+  /** PDF viewer → background: hand this PDF back to Chrome's built-in viewer. */
+  | { type: 'OPEN_NATIVE_PDF'; payload: { url: string } };
 
 export type RuntimeResponse =
   | { ok: true }

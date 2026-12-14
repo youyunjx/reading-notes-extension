@@ -334,6 +334,15 @@ export function PdfViewer() {
     }
   }
 
+  /**
+   * Hand this PDF back to Chrome's built-in viewer. Goes through the background
+   * worker, which arms a one-shot bypass first — otherwise our own PDF redirect
+   * would catch the navigation and bounce straight back here.
+   */
+  const openInNativeViewer = useCallback(() => {
+    void sendMessage({ type: 'OPEN_NATIVE_PDF', payload: { url: fileUrl } });
+  }, [fileUrl]);
+
   const onHighlightClick = useCallback((note: Note) => {
     void sendMessage({
       type: 'FOCUS_NOTE',
@@ -362,6 +371,7 @@ export function PdfViewer() {
           scale={scale}
           setScale={setScale}
           noteCount={notes.length}
+          onOpenNative={openInNativeViewer}
         />
         <div className="pdf-status">
           <p>
@@ -401,8 +411,13 @@ export function PdfViewer() {
           />
 
           <p className="pdf-status-sub">
-            <a href={fileUrl}>Open in Chrome’s built-in PDF viewer instead</a> (no
-            highlighting)
+            {/* Routed through the background worker, which disarms our PDF
+                redirect for one navigation — a plain link would be caught by
+                it and bounce straight back here. */}
+            <button className="pdf-linkbtn" onClick={openInNativeViewer}>
+              Open in Chrome’s built-in PDF viewer instead
+            </button>{' '}
+            (no highlighting)
           </p>
         </div>
       </>
@@ -420,6 +435,7 @@ export function PdfViewer() {
         onDownload={() => void downloadPdf()}
         downloading={downloading}
         canDownload={!!doc}
+        onOpenNative={openInNativeViewer}
       />
 
       <div className="pdf-tools">
@@ -585,6 +601,7 @@ function Toolbar({
   onDownload,
   downloading,
   canDownload,
+  onOpenNative,
 }: {
   fileName: string;
   fileUrl: string;
@@ -594,6 +611,7 @@ function Toolbar({
   onDownload?: () => void;
   downloading?: boolean;
   canDownload?: boolean;
+  onOpenNative?: () => void;
 }) {
   return (
     <div className="pdf-toolbar">
@@ -628,6 +646,13 @@ function Toolbar({
         title="Save this PDF to your computer"
       >
         {downloading ? 'Saving…' : '⬇ Download'}
+      </button>
+      <button
+        className="pdf-btn"
+        onClick={onOpenNative}
+        title="Reopen this PDF in Chrome's built-in viewer (no notes or drawing)"
+      >
+        ⧉ Chrome viewer
       </button>
       <button
         className="pdf-btn"

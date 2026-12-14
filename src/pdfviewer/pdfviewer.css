@@ -318,6 +318,18 @@ body {
   color: #cbd5e1;
 }
 
+/* A button that reads as a link (needed because handing the PDF back to
+   Chrome has to go through the background worker, not an <a href>). */
+.pdf-linkbtn {
+  border: none;
+  background: none;
+  padding: 0;
+  font: inherit;
+  color: var(--brand-light);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .pdf-cta {
   padding: 10px 18px;
   border: none;
