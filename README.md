@@ -26,8 +26,13 @@ on your machine and browsed from a side panel.
   so they reappear next time you open the file.
 - **Draw on PDFs** — add **text boxes, rectangles, ellipses, arrows and ticks** in five colours.
   Drag to draw, drag to move, double-click a text box to edit, Delete to remove. Drawings are
-  saved locally per file — and are **burned into the PDF when you download it**, so they're
+  saved locally per file — and are **burned into the PDF when you save it**, so they're
   visible in any PDF reader.
+- **Save PDFs** — the toolbar's **💾 Save ▾** offers *Save* and *Save as…*. For a PDF on your
+  computer, *Save* writes your drawings straight back into the original file (Chrome asks you
+  to confirm the file once, then later saves are silent); *Save as…* always asks for a name
+  and folder. A PDF served from the web has no file on disk to write back to, so there both
+  options do the same thing — save a copy to your downloads.
 
 > **Restricted pages:** the in-page UI can't appear on `chrome://` pages, the Chrome Web
 > Store, or other extensions' pages — Chrome does not allow content scripts there. You can

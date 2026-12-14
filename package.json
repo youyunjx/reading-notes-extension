@@ -1,6 +1,6 @@
 {
   "name": "jot",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "The ONE tool to jot down your reading ideas based in Chrome.",
   "private": true,
   "type": "module",

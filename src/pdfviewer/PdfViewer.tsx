@@ -14,6 +14,14 @@ import type { AnnotationTool, Note, PdfAnnotation } from '../lib/types';
 import { PdfPage } from './PdfPage';
 import { pageNumberOf } from './textRange';
 import { buildAnnotatedPdf } from './exportPdf';
+import {
+  chooseSaveRoute,
+  isAbort,
+  pickPdfToOpen,
+  pickPdfToSave,
+  supportsFilePicker,
+  writeToHandle,
+} from './fileSave';
 
 // Bundled locally by Vite — no CDN, so the viewer works offline.
 GlobalWorkerOptions.workerSrc = new URL(
@@ -39,6 +47,9 @@ const PDFJS_ASSET_OPTIONS = {
 
 const MIN_SCALE = 0.5;
 const MAX_SCALE = 3;
+
+/** "Save" writes back over the file; "Save as…" always asks where to put it. */
+type SaveMode = 'save' | 'saveAs';
 
 interface Draft {
   quote: string;
@@ -86,9 +97,12 @@ export function PdfViewer() {
   const [draft, setDraft] = useState<Draft | null>(null); // open composer
   const [insight, setInsight] = useState('');
   const [toast, setToast] = useState<string | null>(null);
-  const [downloading, setDownloading] = useState(false);
+  const [saving, setSaving] = useState(false);
   /** Bytes supplied by the user via the file picker, when the URL can't be read. */
   const [localData, setLocalData] = useState<Uint8Array | null>(null);
+  /** The file we can overwrite in place, once the user has pointed at it. */
+  const fileHandleRef = useRef<FileSystemFileHandle | null>(null);
+  const [saveTarget, setSaveTarget] = useState<string | null>(null);
   const [annotations, setAnnotations] = useState<PdfAnnotation[]>([]);
   const [tool, setTool] = useState<AnnotationTool>('select');
   const [color, setColor] = useState('#DC2626');
@@ -137,9 +151,35 @@ export function PdfViewer() {
     if (!file) return;
     try {
       const buf = await file.arrayBuffer();
+      // A plain <input> gives us bytes but no way back to the file, so Save
+      // has to ask where to put it.
+      fileHandleRef.current = null;
+      setSaveTarget(null);
       setDoc(null);
       setLocalData(new Uint8Array(buf));
     } catch (err) {
+      console.error('[Jot] Could not read the chosen file:', err);
+      setError('Could not read that file.');
+    }
+  }
+
+  /** Open a PDF through the File System Access picker, which — unlike a plain
+   *  file input — hands back a handle we can later save straight back to. */
+  async function pickLocalFile() {
+    if (!supportsFilePicker()) {
+      filePickerRef.current?.click();
+      return;
+    }
+    try {
+      const handle = await pickPdfToOpen();
+      if (!handle) return;
+      const buf = await (await handle.getFile()).arrayBuffer();
+      fileHandleRef.current = handle;
+      setSaveTarget(handle.name);
+      setDoc(null);
+      setLocalData(new Uint8Array(buf));
+    } catch (err) {
+      if (isAbort(err)) return;
       console.error('[Jot] Could not read the chosen file:', err);
       setError('Could not read that file.');
     }
@@ -294,43 +334,85 @@ export function PdfViewer() {
   }
 
   /**
-   * Save the PDF to disk. Uses the bytes PDF.js already holds rather than
-   * re-fetching the URL: no second download, it works for local file:// PDFs,
-   * and it can't be intercepted by our own PDF redirect.
+   * The bytes to write out: what PDF.js already holds, rather than re-fetching
+   * the URL (no second download, works for local file:// PDFs, and can't be
+   * intercepted by our own PDF redirect), with any drawings burned in so
+   * they're visible in every PDF reader, not just Jot.
    */
-  async function downloadPdf() {
-    if (!doc || downloading) return;
-    setDownloading(true);
-    let objectUrl: string | null = null;
+  async function currentBytes(source: PDFDocumentProxy): Promise<Uint8Array> {
+    const original = await source.getData();
+    return annotations.length ? await buildAnnotatedPdf(original, annotations) : original;
+  }
+
+  /** Hand the bytes to Chrome's downloader — the only route available when
+   *  there's no file on disk to write back to. */
+  async function downloadCopy(bytes: Uint8Array) {
+    const objectUrl = URL.createObjectURL(
+      new Blob([bytes as BlobPart], { type: 'application/pdf' }),
+    );
     try {
-      const original = await doc.getData();
-      // Burn any drawn text/shapes into the file so they're visible in any
-      // PDF reader, not just Jot.
-      const bytes = annotations.length
-        ? await buildAnnotatedPdf(original, annotations)
-        : original;
-      const blob = new Blob([bytes as BlobPart], { type: 'application/pdf' });
-      objectUrl = URL.createObjectURL(blob);
       // `saveAs` is intentionally omitted so Chrome follows the user's own
       // "Ask where to save each file" preference, like the built-in viewer.
       await chrome.downloads.download({
         url: objectUrl,
         filename: safePdfName(fileName),
       });
-      flashToast(
-        annotations.length
-          ? `✓ PDF downloaded with ${annotations.length} annotation${annotations.length === 1 ? '' : 's'}`
-          : '✓ PDF downloaded',
-      );
-    } catch (err) {
-      console.error('[Jot] PDF download failed:', err);
-      flashToast('Download failed — see console for details.');
     } finally {
-      setDownloading(false);
-      if (objectUrl) {
-        const url = objectUrl;
-        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+    }
+  }
+
+  /**
+   * Save the PDF.
+   *
+   * "Save" overwrites the file we already have a handle for, falling back to
+   * asking once where it lives. "Save as…" always asks. A PDF served from the
+   * web has no file on disk behind it, so there both options do the same
+   * thing: save a copy the way Chrome normally downloads one.
+   */
+  async function savePdf(mode: SaveMode) {
+    if (!doc || saving) return;
+    setSaving(true);
+    try {
+      const bytes = await currentBytes(doc);
+      const extra = annotations.length
+        ? ` with ${annotations.length} annotation${annotations.length === 1 ? '' : 's'}`
+        : '';
+
+      const route = chooseSaveRoute({
+        mode,
+        hasHandle: !!fileHandleRef.current,
+        isLocalFile,
+        canPick: supportsFilePicker(),
+      });
+
+      if (route === 'download') {
+        await downloadCopy(bytes);
+        flashToast(`✓ Saved to your downloads${extra}`);
+        return;
       }
+
+      let handle = route === 'reuse' ? fileHandleRef.current : null;
+      if (!handle) {
+        handle = await pickPdfToSave(safePdfName(fileName));
+        if (!handle) {
+          // No picker available after all — don't lose the user's work.
+          await downloadCopy(bytes);
+          flashToast(`✓ Saved to your downloads${extra}`);
+          return;
+        }
+      }
+
+      await writeToHandle(handle, bytes);
+      fileHandleRef.current = handle;
+      setSaveTarget(handle.name);
+      flashToast(`✓ Saved to ${handle.name}${extra}`);
+    } catch (err) {
+      if (isAbort(err)) return; // the user closed the dialog
+      console.error('[Jot] Saving the PDF failed:', err);
+      flashToast('Save failed — see console for details.');
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -385,13 +467,14 @@ export function PdfViewer() {
                 allow it. Either way works:
               </p>
               <p>
-                <button className="pdf-cta" onClick={() => filePickerRef.current?.click()}>
+                <button className="pdf-cta" onClick={() => void pickLocalFile()}>
                   📂 Open this PDF from your computer
                 </button>
               </p>
               <p className="pdf-status-sub">
                 Nothing to enable — pick the file and Jot opens it right away. Your
-                existing notes for this file still apply.
+                existing notes for this file still apply, and Save can write your
+                notes and drawings straight back to it.
               </p>
               <p className="pdf-status-sub">
                 To skip this step in future, turn on <em>“Allow access to file URLs”</em>{' '}
@@ -432,9 +515,11 @@ export function PdfViewer() {
         scale={scale}
         setScale={setScale}
         noteCount={notes.length}
-        onDownload={() => void downloadPdf()}
-        downloading={downloading}
-        canDownload={!!doc}
+        onSave={(mode) => void savePdf(mode)}
+        saving={saving}
+        canSave={!!doc}
+        saveTarget={saveTarget}
+        isLocalFile={isLocalFile}
         onOpenNative={openInNativeViewer}
       />
 
@@ -489,7 +574,7 @@ export function PdfViewer() {
         <span className="pdf-tool-hint">
           {tool === 'select'
             ? annotations.length
-              ? `${annotations.length} drawing${annotations.length === 1 ? '' : 's'} · included when you download`
+              ? `${annotations.length} drawing${annotations.length === 1 ? '' : 's'} · included when you save`
               : 'Pick a tool to draw on the PDF'
             : 'Drag on the page to draw · Esc to cancel'}
         </span>
@@ -592,15 +677,107 @@ export function PdfViewer() {
   );
 }
 
+/**
+ * The 💾 Save control: a button that drops down Save / Save as…
+ *
+ * Both items are always offered, even for a PDF served from the web where
+ * there's no file on disk to write back to — the subtitles say what each one
+ * will actually do rather than hiding an option the user went looking for.
+ */
+function SaveMenu({
+  onSave,
+  saving,
+  disabled,
+  saveTarget,
+  isLocalFile,
+}: {
+  onSave?: (mode: SaveMode) => void;
+  saving?: boolean;
+  disabled?: boolean;
+  saveTarget?: string | null;
+  isLocalFile?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (!ref.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  function choose(mode: SaveMode) {
+    setOpen(false);
+    onSave?.(mode);
+  }
+
+  return (
+    <div className="pdf-save" ref={ref}>
+      <button
+        className="pdf-btn"
+        onClick={() => setOpen((o) => !o)}
+        disabled={disabled || saving}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        title="Save this PDF, with your drawings included"
+      >
+        {saving ? '💾 Saving…' : '💾 Save'}{' '}
+        <span className="pdf-save-caret" aria-hidden>
+          ▾
+        </span>
+      </button>
+
+      {open && (
+        <div className="pdf-save-menu" role="menu">
+          <button className="pdf-save-item" role="menuitem" onClick={() => choose('save')}>
+            <span>Save</span>
+            <span className="pdf-save-sub">
+              {saveTarget
+                ? `Overwrite ${saveTarget}`
+                : isLocalFile
+                  ? 'Write back to the file on your computer'
+                  : 'Save a copy to your downloads'}
+            </span>
+          </button>
+          <button
+            className="pdf-save-item"
+            role="menuitem"
+            onClick={() => choose('saveAs')}
+          >
+            <span>Save as…</span>
+            <span className="pdf-save-sub">
+              {isLocalFile
+                ? 'Choose a different name or folder'
+                : 'Not a local file — saves the same as Save'}
+            </span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Toolbar({
   fileName,
   fileUrl,
   scale,
   setScale,
   noteCount,
-  onDownload,
-  downloading,
-  canDownload,
+  onSave,
+  saving,
+  canSave,
+  saveTarget,
+  isLocalFile,
   onOpenNative,
 }: {
   fileName: string;
@@ -608,9 +785,11 @@ function Toolbar({
   scale: number;
   setScale: (s: number) => void;
   noteCount: number;
-  onDownload?: () => void;
-  downloading?: boolean;
-  canDownload?: boolean;
+  onSave?: (mode: SaveMode) => void;
+  saving?: boolean;
+  canSave?: boolean;
+  saveTarget?: string | null;
+  isLocalFile?: boolean;
   onOpenNative?: () => void;
 }) {
   return (
@@ -639,14 +818,13 @@ function Toolbar({
       >
         +
       </button>
-      <button
-        className="pdf-btn"
-        onClick={onDownload}
-        disabled={!canDownload || downloading}
-        title="Save this PDF to your computer"
-      >
-        {downloading ? 'Saving…' : '⬇ Download'}
-      </button>
+      <SaveMenu
+        onSave={onSave}
+        saving={saving}
+        disabled={!canSave}
+        saveTarget={saveTarget}
+        isLocalFile={isLocalFile}
+      />
       <button
         className="pdf-btn"
         onClick={onOpenNative}
